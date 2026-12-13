@@ -113,7 +113,7 @@ VOICE_DIR = os.path.join(PROJ, 'models', 'voices')
 _PIPER = {}
 # voix Piper (neuronales, libres) : narrateur = tom ; cris = siwis (femme) / upmc-pierre (homme)
 # 3e valeur : transposition en demi-tons (voix + formants vers le haut = timbre cartoon)
-PIPER_VOICES = {'narr': ('fr_FR-tom-medium', None, 3.5),
+PIPER_VOICES = {'narr': ('fr_FR-tom-medium', None, 2.0),
                 'mb-fr1': ('fr_FR-upmc-medium', 1, 4.0),
                 'mb-fr4': ('fr_FR-siwis-medium', None, 3.0)}
 
