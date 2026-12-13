@@ -1,0 +1,722 @@
+# -*- coding: utf-8 -*-
+"""DANS CETTE VILLE, L'ÉCOLE EST INTERDITE ! - bande son complète : narration et dialogues
+(Piper TTS, voix neuronales libres, re-synthétisées avec le vocodeur WORLD), musique originale
+synthétisée, bruitages synchronisés, mixage final.
+
+Usage : python3 audio.py PROJECT_DIR
+Sorties : audio/voice/*.wav (une par réplique), audio/music/music.wav, audio/sfx/sfx.wav,
+          audio/mix_final.wav, build/narration_timing.json
+"""
+import os, sys, json, subprocess, math
+import numpy as np
+from scipy import signal
+from scipy.io import wavfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from story import LINES, HITS, DURATION, SCENE_STARTS
+
+PROJ = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SR = 48000
+N = int(DURATION * SR)
+rng = np.random.default_rng(1234)
+VDIR = os.path.join(PROJ, 'audio', 'voice')
+os.makedirs(VDIR, exist_ok=True)
+os.makedirs(os.path.join(PROJ, 'audio', 'music'), exist_ok=True)
+os.makedirs(os.path.join(PROJ, 'audio', 'sfx'), exist_ok=True)
+os.makedirs(os.path.join(PROJ, 'build'), exist_ok=True)
+
+# ------------------------------------------------------------------ outils DSP
+def sos(kind, f, order=2):
+    if kind == 'band':
+        return signal.butter(order, [f[0] / (SR / 2), f[1] / (SR / 2)], 'bandpass', output='sos')
+    return signal.butter(order, f / (SR / 2), kind, output='sos')
+
+def filt(x, kind, f, order=2):
+    return signal.sosfilt(sos(kind, f, order), x)
+
+def tvec(dur):
+    return np.arange(int(dur * SR)) / SR
+
+def env_ad(n, a, d, curve=4.0):
+    t = np.arange(n) / SR
+    e = np.minimum(1.0, t / max(a, 1e-4)) * np.exp(-np.maximum(0, t - a) / max(d, 1e-4) * 1.0)
+    return e
+
+def env_asr(n, a, r):
+    t = np.arange(n) / SR
+    dur = n / SR
+    e = np.minimum(1.0, t / max(a, 1e-4)) * np.minimum(1.0, (dur - t) / max(r, 1e-4))
+    return np.clip(e, 0, 1)
+
+def place(buf, sig, t, gain=1.0, pan=0.0):
+    """Ajoute un signal mono (ou stéréo) dans le buffer stéréo à l'instant t."""
+    i = int(round(t * SR))
+    if sig.ndim == 1:
+        l = sig * gain * math.cos((pan + 1) * math.pi / 4)
+        r = sig * gain * math.sin((pan + 1) * math.pi / 4)
+        sig2 = np.stack([l, r], 1) * math.sqrt(2)
+    else:
+        sig2 = sig * gain
+    if i < 0:
+        sig2 = sig2[-i:]
+        i = 0
+    n = min(len(sig2), N - i)
+    if n > 0:
+        buf[i:i + n] += sig2[:n]
+
+def saw(freq, n, phase0=0.0):
+    if np.isscalar(freq):
+        ph = (phase0 + np.arange(n) * freq / SR) % 1.0
+    else:
+        ph = (phase0 + np.cumsum(freq) / SR) % 1.0
+    return 2 * ph - 1
+
+def sine(freq, n, phase0=0.0):
+    if np.isscalar(freq):
+        return np.sin(2 * np.pi * (phase0 + np.arange(n) * freq / SR))
+    return np.sin(2 * np.pi * (phase0 + np.cumsum(freq) / SR))
+
+def noise(n):
+    return rng.standard_normal(n)
+
+def brown(n):
+    b = np.cumsum(rng.standard_normal(n))
+    b = filt(b, 'high', 15)
+    return b / (np.max(np.abs(b)) + 1e-9)
+
+def midi(m):
+    return 440.0 * 2 ** ((m - 69) / 12.0)
+
+def make_ir(dur=2.2, decay=0.9, seed=0):
+    r = np.random.default_rng(seed)
+    n = int(dur * SR)
+    t = np.arange(n) / SR
+    ir = np.zeros((n, 2))
+    for c in range(2):
+        x = r.standard_normal(n) * np.exp(-t / decay * 3.0)
+        x = filt(x, 'low', 6000)
+        ir[:, c] = x
+    ir[0] = 0
+    return ir / np.sqrt(np.sum(ir ** 2, 0))
+
+def reverb(x, ir, wet=0.25):
+    out = np.zeros_like(x)
+    for c in range(2):
+        out[:, c] = signal.fftconvolve(x[:, c], ir[:, c])[:len(x)]
+    return x * (1 - wet) + out * wet
+
+def norm(x, peak=0.9):
+    m = np.max(np.abs(x)) + 1e-9
+    return x / m * peak
+
+
+# ------------------------------------------------------------------ VOIX (Piper + WORLD)
+VOICE_DIR = os.path.join(PROJ, 'models', 'voices')
+_PIPER = {}
+# voix : (modèle Piper, speaker, F0 médian visé (Hz), amplification de l'intonation,
+#         décalage des formants (demi-tons), length_scale de départ, gain)
+VOICES = {
+    'narr':    ('fr_FR-tom-medium', None, 172, 1.9, 1.0, 0.88, 1.0),     # narrateur jeune et dynamique
+    'mia':     ('fr_FR-siwis-medium', None, 330, 1.5, 2.6, 0.9, 0.9),    # petite fille
+    'papy':    ('fr_FR-upmc-medium', 1, 112, 1.3, -1.2, 1.05, 0.95),     # vieil habitant
+    'noa':     ('fr_FR-tom-medium', None, 262, 1.6, 2.8, 0.92, 0.95),    # le nouveau
+    'tom':     ('fr_FR-upmc-medium', 1, 238, 1.4, 2.4, 0.95, 0.95),      # enfant du village
+    'whisper': ('fr_FR-siwis-medium', None, 200, 1.0, 0.0, 1.5, 0.9),    # voix chuchotée de l'école
+    'teacher': ('fr_FR-tom-medium', None, 84, 1.3, -2.2, 1.12, 1.0),     # le professeur
+}
+
+def world_style(x, sr, f0_target, range_mult, formant_semi, whisper=False):
+    import pyworld as pw
+    x = np.ascontiguousarray(x, dtype=np.float64)
+    f0, t = pw.harvest(x, sr, f0_floor=60, f0_ceil=600)
+    sp = pw.cheaptrick(x, f0, t, sr)
+    ap = pw.d4c(x, f0, t, sr)
+    v = f0 > 0
+    if v.sum() > 5:
+        semi = 12 * np.log2(f0[v] / np.median(f0[v]))
+        f0[v] = f0_target * 2 ** (semi * range_mult / 12)
+    if formant_semi:
+        a = 2 ** (formant_semi / 12)
+        k = np.arange(sp.shape[1])
+        sp = np.stack([np.interp(k / a, k, row) for row in sp])
+        ap = np.stack([np.interp(k / a, k, row) for row in ap])
+    if whisper:
+        ap = np.ones_like(ap) * 0.999
+        f0 = np.zeros_like(f0)
+    y = pw.synthesize(f0, sp, ap, sr)
+    return y, (f0, sp, ap)
+
+def tts(text, voice, length_scale, path):
+    import warnings, wave
+    warnings.filterwarnings('ignore')
+    from piper import PiperVoice, SynthesisConfig
+    name, spk, f0t, rm, fs, _, _ = VOICES[voice]
+    if name not in _PIPER:
+        _PIPER[name] = PiperVoice.load(os.path.join(VOICE_DIR, name + '.onnx'))
+    cfg = SynthesisConfig(speaker_id=spk, length_scale=length_scale, noise_scale=0.8, noise_w_scale=1.0)
+    with wave.open(path, 'wb') as wf:
+        _PIPER[name].synthesize_wav(text, wf, syn_config=cfg)
+    sr, x = wavfile.read(path)
+    x = x.astype(np.float64)
+    if x.ndim > 1:
+        x = x.mean(1)
+    x /= 32768.0
+    y, parts = world_style(x, sr, f0t, rm, fs, whisper=(voice == 'whisper'))
+    if voice == 'teacher':
+        # voix doublée une octave plus bas : timbre inquiétant
+        import pyworld as pw
+        f0, sp, ap = parts
+        low = pw.synthesize(f0 * 0.5, sp, ap, sr)
+        n = min(len(y), len(low))
+        y = y[:n] + 0.45 * low[:n]
+    a = np.abs(y)
+    thr = 0.01 * a.max()
+    idx = np.where(a > thr)[0]
+    if len(idx):
+        y = y[max(0, idx[0] - int(0.02 * sr)): idx[-1] + int(0.08 * sr)]
+    return sr, y
+
+def voice_fx(x, sr, voice):
+    x = signal.resample_poly(x, SR, sr)
+    x = filt(x, 'high', 70 if voice != 'teacher' else 40)
+    pres = filt(x, 'band', (2500, 6000))
+    low = filt(x, 'band', (110, 280))
+    x = x + 0.25 * pres + (0.3 if voice in ('narr', 'teacher', 'papy') else 0.0) * low
+    if voice == 'whisper':
+        x = filt(x, 'high', 300)
+    x = x / (np.max(np.abs(x)) + 1e-9)
+    e = np.sqrt(np.maximum(signal.sosfilt(sos('low', 12), x ** 2), 0) + 1e-9)
+    g = 1.0 / np.maximum(1.0, (e / 0.3) ** 0.4)
+    x = np.tanh(x * g * 1.1)
+    if voice == 'papy':   # léger chevrotement
+        x *= 1.0 + 0.08 * np.sin(2 * np.pi * 5.5 * np.arange(len(x)) / SR)
+    return norm(x, 0.95)
+
+timing = {}
+voice_track = np.zeros((N, 2))
+fx_track = np.zeros((N, 2))   # voix avec effets spatiaux (chuchotement, professeur)
+for lid, t0, t1, text, voice in LINES:
+    win = t1 - t0
+    sp = VOICES[voice][5]
+    path = os.path.join(VDIR, lid + '.wav')
+    for _ in range(8):
+        sr, x = tts(text, voice, sp, path)
+        dur = len(x) / sr
+        if dur <= win * 0.985 or sp <= 0.6:
+            break
+        sp = max(0.6, sp * win * 0.96 / dur)
+    y = voice_fx(x, sr, voice)
+    wavfile.write(path, SR, (y * 32767).astype(np.int16))
+    timing[lid] = dict(start=t0, dur=len(y) / SR, text=text, voice=voice, length_scale=round(sp, 3))
+    g = VOICES[voice][6]
+    if voice in ('whisper', 'teacher'):
+        place(fx_track, y, t0, gain=g)
+    else:
+        pan = {'mia': -0.25, 'papy': 0.3, 'noa': 0.0, 'tom': 0.2}.get(voice, 0.0)
+        place(voice_track, y, t0, gain=g, pan=pan)
+    print('%s [%s] %.2fs (fenêtre %.2fs, length_scale %.2f)' % (lid, voice, len(y) / SR, win, sp))
+
+with open(os.path.join(PROJ, 'build', 'narration_timing.json'), 'w') as fh:
+    json.dump(timing, fh, indent=1, ensure_ascii=False)
+
+voice_track = reverb(voice_track, make_ir(0.9, 0.3, 1), 0.08)
+# chuchotement : grande réverbération + écho ; professeur : salle de classe
+wh = fx_track.copy()
+wh[:int(50 * SR)] = reverb(fx_track[:int(50 * SR)], make_ir(3.2, 1.4, 3), 0.55)
+wh[int(50 * SR):] = reverb(fx_track[int(50 * SR):], make_ir(1.6, 0.7, 4), 0.28)
+fx_track = wh
+# ------------------------------------------------------------------ MUSIQUE
+music = np.zeros((N, 2))
+
+def pad(notes, t0, t1, gain=0.1, cutoff=1400, a=1.2, r=1.5, detune=0.12, pan_spread=0.5):
+    n = int((t1 - t0) * SR)
+    out = np.zeros((n, 2))
+    for k, m in enumerate(notes):
+        f = midi(m)
+        for d, p in ((-detune, -pan_spread), (0, 0), (detune, pan_spread)):
+            s = saw(f * 2 ** (d / 12), n, rng.random())
+            pl = math.cos((p + 1) * math.pi / 4) * math.sqrt(2)
+            pr = math.sin((p + 1) * math.pi / 4) * math.sqrt(2)
+            out[:, 0] += s * pl
+            out[:, 1] += s * pr
+    for c in range(2):
+        out[:, c] = filt(out[:, c], 'low', cutoff, 2)
+    e = env_asr(n, a, r)
+    out *= e[:, None] * gain / max(1, len(notes))
+    place(music, out, t0)
+
+def bell(m, t, gain=0.12, dur=2.5, pan=0.0):
+    n = int(dur * SR)
+    f = midi(m)
+    s = np.zeros(n)
+    for ratio, amp, dec in ((1, 1, 1.0), (2.0, 0.5, 0.6), (3.01, 0.25, 0.35), (4.2, 0.15, 0.2), (5.4, 0.08, 0.12)):
+        s += amp * sine(f * ratio, n) * np.exp(-np.arange(n) / SR / (dec * dur / 2.5))
+    s *= np.minimum(1, np.arange(n) / (0.004 * SR))
+    place(music, s * gain, t, pan=pan)
+
+def pluck(m, t, gain=0.15, dur=0.35, cutoff=900, pan=0.0):
+    n = int(dur * SR)
+    f = midi(m)
+    s = saw(f, n) + 0.6 * saw(f * 1.005, n)
+    s = filt(s, 'low', cutoff)
+    s *= env_ad(n, 0.005, dur * 0.35)
+    place(music, s * gain, t, pan=pan)
+
+def kick(t, gain=0.5, f0=110, f1=42, dur=0.45):
+    n = int(dur * SR)
+    tt = np.arange(n) / SR
+    fr = f1 + (f0 - f1) * np.exp(-tt * 28)
+    s = sine(fr, n) * np.exp(-tt * 7)
+    s += 0.3 * noise(n) * np.exp(-tt * 120)
+    place(music, s * gain, t)
+
+def tom(t, gain=0.35, f0=140):
+    n = int(0.6 * SR)
+    tt = np.arange(n) / SR
+    fr = f0 * (1 + 0.6 * np.exp(-tt * 20))
+    s = sine(fr, n) * np.exp(-tt * 6) + 0.15 * filt(noise(n), 'band', (200, 1200)) * np.exp(-tt * 25)
+    place(music, s * gain, t, pan=rng.uniform(-0.3, 0.3))
+
+def hat(t, gain=0.05):
+    n = int(0.08 * SR)
+    s = filt(noise(n), 'high', 7000) * np.exp(-np.arange(n) / SR * 60)
+    place(music, s * gain, t, pan=0.25)
+
+def braam(t, notes=(26, 38, 45, 50), dur=3.5, gain=0.45):
+    n = int(dur * SR)
+    tt = np.arange(n) / SR
+    s = np.zeros(n)
+    for m in notes:
+        f = midi(m)
+        for d in (-0.15, 0, 0.15):
+            s += saw(f * 2 ** (d / 12), n, rng.random())
+    # filtre qui s'ouvre puis se referme
+    cut = 200 + 2200 * np.exp(-tt * 1.4) * np.minimum(1, tt / 0.08)
+    out = np.zeros(n)
+    zi = None
+    blk = 512
+    for i in range(0, n, blk):
+        sb = sos('low', float(cut[i]), 2)
+        if zi is None:
+            zi = signal.sosfilt_zi(sb) * 0
+        out[i:i + blk], zi = signal.sosfilt(sb, s[i:i + blk], zi=zi)
+    out = np.tanh(out / len(notes) * 1.5)
+    out *= np.minimum(1, tt / 0.03) * np.exp(-tt / (dur * 0.45))
+    place(music, out * gain, t)
+    kick(t, gain * 1.2, 90, 32, 1.2)
+
+def riser(t0, t1, gain=0.12):
+    n = int((t1 - t0) * SR)
+    tt = np.arange(n) / SR
+    u = tt / (t1 - t0)
+    s = noise(n)
+    out = np.zeros(n)
+    blk = 1024
+    zi = None
+    for i in range(0, n, blk):
+        fc = 300 + 6000 * u[i] ** 2
+        sb = sos('band', (fc * 0.7, fc * 1.3), 2)
+        if zi is None:
+            zi = signal.sosfilt_zi(sb) * 0
+        out[i:i + blk], zi = signal.sosfilt(sb, s[i:i + blk], zi=zi)
+    tone = sine(200 * 2 ** (u * 2.5), n) * 0.25
+    out = (out / (np.max(np.abs(out)) + 1e-9) + tone) * u ** 2
+    place(music, out * gain, t0)
+
+def drone(t0, t1, m=26, gain=0.18):
+    n = int((t1 - t0) * SR)
+    tt = np.arange(n) / SR
+    f = midi(m)
+    s = sine(f, n) + 0.5 * sine(f * 2, n) + 0.25 * saw(f * 1.002, n)
+    s = filt(s, 'low', 400)
+    s *= (0.8 + 0.2 * np.sin(2 * np.pi * 0.15 * tt)) * env_asr(n, 1.5, 1.5)
+    place(music, s * gain, t0)
+
+def tremolo(notes, t0, t1, gain=0.05, rate=11):
+    n = int((t1 - t0) * SR)
+    tt = np.arange(n) / SR
+    s = np.zeros(n)
+    for m in notes:
+        s += saw(midi(m), n, rng.random()) + saw(midi(m) * 1.003, n, rng.random())
+    s = filt(s, 'low', 3500) * (0.6 + 0.4 * np.sin(2 * np.pi * rate * tt)) * env_asr(n, 0.8, 0.4)
+    place(music, s * gain / len(notes), t0, pan=0.0)
+
+D = 50  # D3
+
+# ------------------------------------------------------------------ BRUITAGES
+sfx = np.zeros((N, 2))
+
+def whoosh(t, dur=0.6, gain=0.2, f0=300, f1=3000, pan=0.0):
+    n = int(dur * SR)
+    s = noise(n)
+    out = np.zeros(n)
+    blk = 512
+    zi = None
+    for i in range(0, n, blk):
+        u = i / n
+        fc = f0 + (f1 - f0) * u
+        sb = sos('band', (fc * 0.6, fc * 1.5), 2)
+        if zi is None:
+            zi = signal.sosfilt_zi(sb) * 0
+        out[i:i + blk], zi = signal.sosfilt(sb, s[i:i + blk], zi=zi)
+    out = out / (np.max(np.abs(out)) + 1e-9)
+    e = np.sin(np.pi * np.arange(n) / n) ** 2
+    place(sfx, out * e * gain, t, pan=pan)
+
+def impact(t, gain=0.6):
+    n = int(2.5 * SR)
+    tt = np.arange(n) / SR
+    s = sine(30 + 90 * np.exp(-tt * 9), n) * np.exp(-tt * 2.2)
+    s += 0.5 * filt(noise(n), 'low', 1800) * np.exp(-tt * 9)
+    s += 0.25 * filt(noise(n), 'high', 3000) * np.exp(-tt * 18)
+    place(sfx, np.tanh(s * 1.4) * gain, t)
+
+def rumble(t0, t1, gain=0.3, a=0.6, r=1.0):
+    n = int((t1 - t0) * SR)
+    s = brown(n)
+    s = filt(s, 'low', 90, 2)
+    s = s / (np.max(np.abs(s)) + 1e-9)
+    rattle = filt(noise(n), 'band', (1500, 4000)) * 0.08 * (np.abs(np.sin(np.arange(n) / SR * 23)) ** 8)
+    st = np.stack([s + rattle, np.roll(s, 800) + np.roll(rattle, 300)], 1)
+    st *= env_asr(n, a, r)[:, None]
+    place(sfx, st * gain, t0)
+
+def thump(t, gain=0.4, f=60):
+    n = int(1.2 * SR)
+    tt = np.arange(n) / SR
+    s = sine(f * (1 + 0.5 * np.exp(-tt * 15)), n) * np.exp(-tt * 5)
+    s += 0.3 * filt(noise(n), 'low', 400) * np.exp(-tt * 12)
+    place(sfx, s * gain, t)
+
+def heartbeat(t0, t1, bpm0=70, bpm1=110, gain=0.35):
+    tt = t0
+    while tt < t1:
+        u = (tt - t0) / (t1 - t0)
+        bpm = bpm0 + (bpm1 - bpm0) * u
+        thump(tt, gain, 50)
+        thump(tt + 0.2, gain * 0.7, 45)
+        tt += 60 / bpm
+
+def breath(t0, t1, gain=0.12):
+    """Respiration lente du géant, synchronisée sur sin(t*1.3) de l'animation."""
+    n = int((t1 - t0) * SR)
+    tt = t0 + np.arange(n) / SR
+    inhale = np.maximum(0, np.cos(tt * 1.3))   # dérivée de sin -> inspiration
+    exhale = np.maximum(0, -np.cos(tt * 1.3))
+    nz = filt(noise(n), 'band', (180, 1100))
+    nz = nz / (np.max(np.abs(nz)) + 1e-9)
+    snore = filt(saw(38 + 4 * np.sin(tt * 3), n), 'band', (60, 500))
+    snore = snore / (np.max(np.abs(snore)) + 1e-9)
+    s = nz * (inhale ** 2 * 0.6 + exhale ** 2 * 0.9) + snore * exhale ** 3 * 0.5
+    s *= env_asr(n, 1.0, 1.0)
+    place(sfx, s * gain, t0)
+
+def growl(t0, t1, gain=0.35):
+    n = int((t1 - t0) * SR)
+    tt = np.arange(n) / SR
+    f = 46 + 10 * np.sin(tt * 2.2) + 4 * np.sin(tt * 17)
+    s = saw(f, n) + 0.6 * saw(f * 1.5, n)
+    s = filt(s, 'band', (80, 700))
+    s = np.tanh(s * 2)
+    s *= env_asr(n, 0.5, 1.0)
+    place(sfx, s * gain, t0)
+
+def creak(t0, t1, gain=0.2):
+    n = int((t1 - t0) * SR)
+    tt = np.arange(n) / SR
+    f = 28 + 18 * (tt / (t1 - t0)) + 6 * np.sin(tt * 9)
+    s = filt(saw(f, n), 'band', (150, 1400))
+    s *= env_asr(n, 0.2, 0.3)
+    place(sfx, s / (np.max(np.abs(s)) + 1e-9) * gain, t0)
+
+def shimmer(t, gain=0.12, dur=2.5):
+    n = int(dur * SR)
+    tt = np.arange(n) / SR
+    s = np.zeros(n)
+    for k in range(14):
+        f = rng.uniform(2500, 7500)
+        st = rng.uniform(0, dur * 0.5)
+        s += sine(f, n) * np.exp(-np.maximum(0, tt - st) * 4) * (tt > st)
+    place(sfx, s * gain / 5, t, pan=rng.uniform(-0.3, 0.3))
+
+def bird(t, gain=0.03):
+    n = int(0.18 * SR)
+    tt = np.arange(n) / SR
+    f0 = rng.uniform(2500, 4200)
+    f = f0 * (1 + 0.35 * np.sin(np.pi * tt / tt[-1]))
+    s = sine(f, n) * np.sin(np.pi * tt / tt[-1]) ** 2
+    place(sfx, s * gain, t, pan=rng.uniform(-0.8, 0.8))
+
+def footstep(t, gain, run=False):
+    n = int(0.12 * SR)
+    tt = np.arange(n) / SR
+    s = filt(noise(n), 'band', (250, 2200)) * np.exp(-tt * (55 if run else 70))
+    s += 0.8 * sine(95 + rng.uniform(-10, 10), n) * np.exp(-tt * 45)
+    place(sfx, s * gain, t, pan=rng.uniform(-0.25, 0.25))
+
+
+def music_box(notes_times, gain=0.1, detune=0.0, pan_cycle=True):
+    for i, (m, t) in enumerate(notes_times):
+        bell(m + (rng.uniform(-detune, detune) if detune else 0), t, gain, 1.8, pan=(0.3 if i % 2 else -0.3) if pan_cycle else 0)
+
+# thème « boîte à musique » (ré mineur), joué de façon de plus en plus inquiétante
+THEME = [74, 77, 81, 79, 77, 76, 74, 69, 70, 74, 73, 69]
+
+def theme(t0, step=0.36, gain=0.09, transpose=0, detune=0.0, count=None):
+    seq = THEME if count is None else THEME[:count]
+    music_box([(m + transpose, t0 + i * step) for i, m in enumerate(seq)], gain, detune)
+
+# --- S1 : accroche (0-8)
+pad([D, D + 3, D + 7], 0.0, 8.4, 0.09, 1200, a=1.5)
+drone(0.0, 8.5, D - 24, 0.12)
+theme(0.3, 0.33, 0.085)
+braam(2.3, notes=(26, 38, 45, 50), dur=3.0, gain=0.3)
+theme(4.6, 0.33, 0.07, 0, 0.0, 9)
+riser(6.6, 8.0, 0.08)
+# --- S2 : la règle (8-19)
+pad([D - 2, D + 2, D + 5], 8.0, 14.3, 0.07, 1000, a=0.8)
+for i in range(10):
+    pluck([62, 65, 69, 65][i % 4], 8.2 + i * 0.6, 0.06, 0.4, 900, pan=0.2 * (-1) ** i)
+drone(10.3, 19.3, D - 24, 0.14)
+pad([D, D + 1, D + 6], 14.0, 19.2, 0.08, 800, a=1.2)
+tremolo([62, 63], 15.0, 19.0, 0.035)
+riser(17.2, 19.0, 0.09)
+# --- S3 : le nouveau (19-31)
+for i in range(7):
+    pluck([69, 72, 74, 77][i % 4], 19.2 + i * 0.55, 0.06, 0.35, 1400, pan=0.25 * (-1) ** i)
+pad([D + 3, D + 7, D + 10], 19.0, 23.4, 0.06, 1300, a=0.6, r=0.2)
+# 23.3 : tout s'arrête (silence pesant), puis tension
+drone(24.4, 31.3, D - 24, 0.13)
+pad([D, D + 3, D + 8], 24.6, 31.2, 0.065, 700, a=1.5)
+for i, t in enumerate((25.0, 26.6, 28.2, 29.8)):
+    bell([74, 73, 74, 70][i], t, 0.06, 2.4, pan=0.2)
+riser(29.4, 31.0, 0.1)
+# --- S4 : la nuit (31-44)
+drone(31.0, 44.4, D - 24, 0.16)
+pad([D - 12, D - 9, D - 5], 31.0, 44.2, 0.07, 600, a=2.0)
+theme(31.4, 0.5, 0.05, -12, 0.25, 8)
+tremolo([D + 12, D + 13], 35.0, 44.0, 0.03, 9)
+braam(39.4, notes=(26, 33, 38, 39), dur=2.6, gain=0.22)
+riser(41.8, 44.0, 0.11)
+# --- S5 : l'entrée (44-57)
+drone(44.0, 57.4, D - 24, 0.17)
+pad([D, D + 1, D + 5], 44.0, 51.1, 0.07, 650, a=1.0, r=0.1)
+for i, t in enumerate(np.arange(47.4, 51.0, 0.9)):
+    kick(t, 0.18, 70, 38, 0.5)
+braam(51.2, notes=(26, 38, 41, 50), dur=3.0, gain=0.3)
+braam(52.1, notes=(25, 37, 44, 49), dur=3.4, gain=0.35)
+pad([D + 1, D + 4, D + 7], 53.4, 57.4, 0.07, 900, a=0.8)
+tremolo([D + 24, D + 25], 53.5, 57.2, 0.03, 13)
+# --- S6 : le secret (57-70)
+drone(57.0, 70.2, D - 24, 0.18)
+pad([D - 1, D + 2, D + 6], 57.0, 60.4, 0.06, 700, a=1.0, r=0.1)
+braam(60.4, notes=(26, 38, 45, 51), dur=3.0, gain=0.34)
+tremolo([D + 12, D + 13, D + 18], 61.0, 66.7, 0.035, 11)
+theme(61.2, 0.42, 0.045, 0, 0.5, 6)
+braam(66.8, notes=(24, 36, 43, 48, 51), dur=3.6, gain=0.42)
+pad([D - 12, D - 11, D - 6, D + 1], 66.8, 70.2, 0.08, 1100, a=0.2)
+# --- S7 : rebondissement (70-80)
+tremolo([D + 12, D + 13, D + 19], 70.0, 72.4, 0.05, 15)
+riser(70.6, 72.4, 0.16)
+# 72.4 - 73.2 : silence dramatique
+braam(73.2, notes=(24, 36, 39, 48), dur=2.8, gain=0.45)
+drone(73.3, 75.9, D - 26, 0.14)
+# le lendemain matin : boîte à musique désaccordée, puis dernier coup
+theme(76.0, 0.3, 0.07, 0, 0.35, 8)
+pad([D, D + 3, D + 7], 75.95, 78.3, 0.05, 1300, a=0.3, r=0.2)
+braam(78.3, notes=(26, 38, 41, 45, 50), dur=1.7, gain=0.42)
+pad([D - 12, D - 11, D - 5, D + 1], 78.3, 80.0, 0.07, 900, a=0.05, r=0.6)
+
+# ------------------------------------------------------------------ BRUITAGES (scénario)
+def crickets(t0, t1, gain=0.02):
+    tt = t0
+    while tt < t1:
+        f = rng.uniform(4200, 5200)
+        n = int(0.035 * SR)
+        for k in range(rng.integers(2, 4)):
+            s = sine(f, n) * np.sin(np.pi * np.arange(n) / n) ** 2
+            place(sfx, s * gain, tt + k * 0.05, pan=rng.uniform(-0.8, 0.8))
+        tt += rng.uniform(0.15, 0.45)
+
+def owl(t, gain=0.06):
+    for k, (d, f) in enumerate(((0.35, 410), (0.6, 380))):
+        n = int(d * SR)
+        tt = np.arange(n) / SR
+        s = sine(f * (1 - 0.08 * tt / d), n) * np.sin(np.pi * tt / d) ** 1.5
+        place(sfx, s * gain, t + k * 0.55, pan=-0.6)
+
+def door_creak(t0, t1, gain=0.25, pitch=1.0):
+    n = int((t1 - t0) * SR)
+    tt = np.arange(n) / SR
+    u = tt / (t1 - t0)
+    f = pitch * (18 + 30 * np.sin(np.pi * u) + 8 * np.sin(tt * 7) + 3 * np.sin(tt * 23))
+    s = saw(f, n)
+    s = filt(s, 'band', (250, 2600))
+    s = s / (np.max(np.abs(s)) + 1e-9)
+    s += 0.25 * filt(noise(n), 'band', (1500, 4000)) * np.abs(np.sin(tt * 31))
+    s *= env_asr(n, 0.15, 0.25)
+    place(sfx, s * gain, t0, pan=0.1)
+
+def metal_creak(t0, t1, gain=0.18):
+    n = int((t1 - t0) * SR)
+    tt = np.arange(n) / SR
+    f = 600 + 260 * np.sin(np.pi * tt / (t1 - t0)) + 40 * np.sin(tt * 19)
+    s = sine(f, n) + 0.5 * sine(f * 2.7, n) + 0.3 * sine(f * 4.1, n)
+    s *= (0.5 + 0.5 * np.abs(np.sin(tt * 13))) * env_asr(n, 0.08, 0.2)
+    place(sfx, s * gain / 1.8, t0, pan=0.0)
+
+def slam(t, gain=0.7):
+    n = int(1.6 * SR)
+    tt = np.arange(n) / SR
+    s = 0.9 * filt(noise(n), 'low', 900) * np.exp(-tt * 22)
+    s += sine(70 * (1 + 0.6 * np.exp(-tt * 30)), n) * np.exp(-tt * 6)
+    s += 0.2 * filt(noise(n), 'band', (2000, 5000)) * np.exp(-tt * 40)
+    place(sfx, np.tanh(s * 1.5) * gain, t)
+    place(sfx, reverb(np.stack([s, s], 1), make_ir(2.0, 0.9, 7), 1.0) * gain * 0.35, t)
+
+def school_bell(t0, t1, gain=0.32):
+    n = int((t1 - t0) * SR)
+    tt = np.arange(n) / SR
+    s = np.zeros(n)
+    for ratio, amp in ((1.0, 1.0), (2.76, 0.6), (5.4, 0.35), (8.9, 0.2)):
+        s += amp * sine(1180 * ratio, n)
+    hammer = (0.55 + 0.45 * np.sign(np.sin(2 * np.pi * 24 * tt)))
+    s *= hammer * env_asr(n, 0.01, 0.12)
+    s = np.tanh(s * 0.9)
+    st = np.stack([s, np.roll(s, 400)], 1)
+    st = reverb(st, make_ir(1.8, 0.8, 9), 0.4)
+    place(sfx, st * gain, t0)
+
+def buzz(t0, t1, gain=0.02):
+    n = int((t1 - t0) * SR)
+    tt = np.arange(n) / SR
+    s = saw(100, n) * 0.6 + sine(50, n)
+    s = filt(s, 'band', (80, 2500))
+    fl = 1.0 - 0.8 * (np.sin(tt * 3.1 * 3.0 + 11) > 0.62)
+    s *= fl * env_asr(n, 0.3, 0.3)
+    place(sfx, s * gain, t0, pan=0.3)
+
+def whisper_amb(t0, t1, gain=0.05):
+    tt = t0
+    while tt < t1:
+        d = rng.uniform(0.5, 1.2)
+        n = int(d * SR)
+        s = filt(noise(n), 'band', (rng.uniform(900, 1500), rng.uniform(2500, 4000)))
+        s *= np.sin(np.pi * np.arange(n) / n) ** 2 * (0.6 + 0.4 * np.sin(np.arange(n) / SR * 2 * np.pi * rng.uniform(5, 9)))
+        place(sfx, s / (np.max(np.abs(s)) + 1e-9) * gain, tt, pan=rng.uniform(-0.9, 0.9))
+        tt += rng.uniform(0.6, 1.6)
+
+def crack(t, gain=0.25):
+    for k in range(4):
+        n = int(0.05 * SR)
+        s = filt(noise(n), 'band', (800, 5000)) * np.exp(-np.arange(n) / SR * 90)
+        place(sfx, s * gain, t + k * 0.035 + rng.uniform(0, 0.02), pan=rng.uniform(-0.7, 0.7))
+
+def ball_bounce(t, gain=0.08):
+    n = int(0.15 * SR)
+    tt = np.arange(n) / SR
+    s = sine(180 * (1 + np.exp(-tt * 40)), n) * np.exp(-tt * 30) + 0.3 * filt(noise(n), 'low', 1200) * np.exp(-tt * 60)
+    place(sfx, s * gain, t, pan=0.15)
+
+# ambiance de jour : vent doux, oiseaux, ballon
+wind = filt(brown(N), 'band', (120, 900))
+wind = wind / (np.max(np.abs(wind)) + 1e-9)
+ws = 0.03 + 0.012 * np.sin(np.arange(N) / SR * 0.4)
+for (a, b, g) in ((0, 31, 1.0), (31, 44.3, 1.6), (75.9, 80, 1.0)):
+    i0, i1 = int(a * SR), int(b * SR)
+    sfx[i0:i1, 0] += wind[i0:i1] * ws[i0:i1] * g
+    sfx[i0:i1, 1] += np.roll(wind, 2000)[i0:i1] * ws[i0:i1] * g
+for k in range(40):
+    tb = rng.uniform(0.0, 23.0) if k < 30 else rng.uniform(76.0, 79.5)
+    for j in range(rng.integers(1, 4)):
+        bird(tb + j * 0.14, 0.022)
+for t0 in list(np.arange(0.0, 23.3, 1.3)) + list(np.arange(75.9, 80.0, 1.3)):
+    ball_bounce(float(t0), 0.05)
+# nuit : grillons, chouette
+crickets(31.0, 44.3, 0.016)
+owl(35.2, 0.05)
+# porte de la maison, portail, porte de l'école, porte de la classe
+door_creak(31.05, 31.7, 0.12, 1.4)
+metal_creak(41.85, 42.8, 0.14)
+door_creak(44.6, 47.1, 0.3, 1.0)
+slam(52.05, 0.75)
+door_creak(57.4, 59.4, 0.28, 0.8)
+# couloir : bourdonnement des néons, chuchotements
+buzz(47.0, 57.5, 0.02)
+whisper_amb(47.5, 57.0, 0.035)
+school_bell(51.2, 53.0, 0.3)
+# les têtes se retournent
+crack(60.4, 0.3)
+whoosh(60.3, 0.4, 0.12, 400, 3000)
+heartbeat(61.2, 66.6, 74, 118, 0.38)
+shimmer(66.8, 0.14, 2.4)
+# le professeur se lève : craquements
+for k in range(6):
+    crack(70.7 + k * 0.35, 0.18)
+door_creak(70.8, 72.3, 0.1, 0.5)
+# noir total
+slam(73.2, 0.5)
+impact(73.2, 0.55)
+# coups de théâtre et transitions
+for h in HITS:
+    if h in (51.2, 52.1, 73.2):
+        continue
+    impact(h, 0.42)
+for sc in SCENE_STARTS:
+    whoosh(sc - 0.35, 0.5, 0.12, 400, 4000)
+for c in (4.5, 6.6, 10.25, 14.1, 21.4, 24.6, 27.75, 34.1, 37.5, 41.5, 47.2, 51.15, 55.5, 59.6, 62.0, 64.1,
+          66.8, 71.6, 75.9, 77.6):
+    whoosh(c - 0.22, 0.32, 0.05, 800, 5000)
+
+# pas (exportés depuis l'animation Blender)
+ev_path = os.path.join(PROJ, 'build', 'events.json')
+if os.path.exists(ev_path):
+    ev = json.load(open(ev_path))
+    cnt = 0
+    for t, cid, dist, run in ev['steps']:
+        if dist > 20:
+            continue
+        g = min(0.22, 1.3 / (dist + 2.5)) * (1.2 if run else 1.0)
+        if cid == 'noa':
+            g *= 1.5
+            if 47.0 <= t < 60.9:
+                g *= 1.3   # pas qui résonnent dans le couloir
+        footstep(t, g, run)
+        cnt += 1
+    print('pas :', cnt)
+else:
+    print('ATTENTION : events.json absent, pas de bruits de pas')
+
+# ------------------------------------------------------------------ MIXAGE
+def write(path, x):
+    wavfile.write(path, SR, (np.clip(x, -1, 1) * 32767).astype(np.int16))
+
+def gate(x, t0, t1, keep=0.0, fade=0.08):
+    g = np.ones(N)
+    i0, i1 = int(t0 * SR), int(t1 * SR)
+    fd = int(fade * SR)
+    g[i0:i1] = keep
+    g[max(0, i0 - fd):i0] = np.linspace(1, keep, i0 - max(0, i0 - fd))
+    g[i1:i1 + fd] = np.linspace(keep, 1, len(g[i1:i1 + fd]))
+    return x * g[:, None]
+
+music = norm(music, 0.9)
+sfx = norm(sfx, 0.9)
+write(os.path.join(PROJ, 'audio', 'music', 'music.wav'), music)
+write(os.path.join(PROJ, 'audio', 'sfx', 'sfx.wav'), sfx)
+# silences dramatiques
+music = gate(music, 23.3, 24.45, 0.0, 0.05)
+music = gate(music, 72.4, 73.2, 0.0, 0.1)
+sfx = gate(sfx, 72.45, 73.15, 0.05, 0.1)
+# ducking : la musique baisse sous les voix
+allv = voice_track + fx_track
+venv = np.abs(allv).max(1)
+venv = signal.sosfilt(sos('low', 4), venv)
+venv = venv / (venv.max() + 1e-9)
+duck = 1.0 - 0.5 * np.clip(venv * 3, 0, 1)
+mix = (voice_track * 1.0 + fx_track * 1.0 + music * 0.36 * duck[:, None]
+       + sfx * 0.55 * (1 - 0.25 * np.clip(venv * 3, 0, 1))[:, None])
+mix = np.tanh(mix * 1.1) / np.tanh(1.1)
+mix = norm(mix, 0.97)
+write(os.path.join(PROJ, 'audio', 'mix_final.wav'), mix)
+print('MIX OK', mix.shape[0] / SR, 's')

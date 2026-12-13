@@ -29,3 +29,7 @@ le_geant/build/
 le_geant/logs/
 le_geant/scripts/__pycache__/
 le_geant/models/voices/
+ecole_interdite/renders/
+ecole_interdite/build/
+ecole_interdite/logs/
+ecole_interdite/scripts/__pycache__/
