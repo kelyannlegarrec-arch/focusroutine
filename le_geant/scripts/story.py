@@ -31,7 +31,7 @@ SCENE_STARTS = [s[0] for s in SCENES[1:]]
 # pour tenir dans la fenêtre [début, fin max].
 NARRATION = [
     ("n01", 0.10, 2.20, "Personne ne s'attendait à ça...", 150, 38),
-    ("n02", 2.25, 4.85, "Ce matin, notre petite ville était parfaitement calme.", 175, 45),
+    ("n02", 2.25, 4.85, "Ce matin, notre ville était si calme.", 175, 45),
     ("n03", 4.95, 7.95, "Puis, une ombre gigantesque a recouvert la rue !", 165, 52),
     ("n04", 8.40, 10.40, "Quand on a levé les yeux...", 150, 40),
     ("n05", 10.55, 13.00, "Un géant est apparu dans notre ville !", 160, 58),
@@ -53,9 +53,9 @@ NARRATION = [
     ("n21", 64.70, 67.50, "Mais ce qu'il a fait ensuite était incroyable...", 160, 46),
     ("n22", 67.65, 69.90, "Il lui a tendu la main.", 145, 48),
     ("n23", 70.35, 73.45, "Léo est monté... et le géant l'a soulevé jusqu'au ciel !", 170, 52),
-    ("n24", 73.60, 75.30, "Leurs étoiles se sont mises à briller.", 170, 50),
-    ("n25", 75.45, 77.75, "Mais derrière les collines... d'autres yeux se sont ouverts.", 175, 36),
-    ("n26", 77.85, 79.90, "La suite... est encore plus incroyable.", 165, 48),
+    ("n24", 73.60, 75.30, "Leurs étoiles brillaient.", 170, 50),
+    ("n25", 75.45, 77.75, "Mais là-bas, d'autres yeux se sont ouverts.", 175, 36),
+    ("n26", 77.85, 79.90, "La suite est encore plus incroyable !", 165, 48),
 ]
 
 # Cris des habitants (voix aiguës)

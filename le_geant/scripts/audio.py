@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Génère toute la bande son : narration (espeak-ng + MBROLA), cris, musique
+"""Génère toute la bande son : narration (Piper TTS, voix neuronales libres), cris, musique
 originale synthétisée, bruitages synchronisés, mixage final.
 
 Usage : python3 audio.py PROJECT_DIR
@@ -109,9 +109,24 @@ def norm(x, peak=0.9):
     return x / m * peak
 
 # ------------------------------------------------------------------ NARRATION
-def tts(text, voice, speed, pitch, path):
-    subprocess.run(['espeak-ng', '-v', voice, '-s', str(int(speed)), '-p', str(int(pitch)),
-                    '-g', '2', '-w', path, text], check=True, capture_output=True)
+VOICE_DIR = os.path.join(PROJ, 'models', 'voices')
+_PIPER = {}
+# voix Piper (neuronales, libres) : narrateur = tom ; cris = siwis (femme) / upmc-pierre (homme)
+PIPER_VOICES = {'narr': ('fr_FR-tom-medium', None),
+                'mb-fr1': ('fr_FR-upmc-medium', 1),
+                'mb-fr4': ('fr_FR-siwis-medium', None)}
+
+def tts(text, voice, length_scale, path):
+    import warnings, wave
+    warnings.filterwarnings('ignore')
+    from piper import PiperVoice, SynthesisConfig
+    name, spk = PIPER_VOICES[voice]
+    if name not in _PIPER:
+        _PIPER[name] = PiperVoice.load(os.path.join(VOICE_DIR, name + '.onnx'))
+    cfg = SynthesisConfig(speaker_id=spk, length_scale=length_scale,
+                          noise_scale=0.667, noise_w_scale=0.8)
+    with wave.open(path, 'wb') as wf:
+        _PIPER[name].synthesize_wav(text, wf, syn_config=cfg)
     sr, x = wavfile.read(path)
     x = x.astype(np.float64)
     if x.ndim > 1:
@@ -126,41 +141,40 @@ def tts(text, voice, speed, pitch, path):
     return sr, x
 
 def voice_fx(x, sr, deep=True):
+    """Traitement léger pour une voix naturelle : EQ chaleur/présence + compression douce."""
     x = signal.resample_poly(x, SR, sr)
-    x = filt(x, 'high', 75)
-    # présence + chaleur
-    pres = filt(x, 'band', (2200, 5000))
-    low = filt(x, 'band', (120, 320))
-    x = x + 0.55 * pres + (0.35 if deep else 0.0) * low
-    x = np.tanh(x / (np.max(np.abs(x)) + 1e-9) * 1.6)
-    # compresseur simple
+    x = filt(x, 'high', 70)
+    pres = filt(x, 'band', (2500, 6000))
+    low = filt(x, 'band', (110, 280))
+    x = x + 0.25 * pres + (0.30 if deep else 0.0) * low
+    x = x / (np.max(np.abs(x)) + 1e-9)
     e = np.sqrt(np.maximum(signal.sosfilt(sos('low', 12), x ** 2), 0) + 1e-9)
-    g = 1.0 / np.maximum(1.0, (e / 0.25) ** 0.5)
-    x = x * g
+    g = 1.0 / np.maximum(1.0, (e / 0.3) ** 0.4)
+    x = np.tanh(x * g * 1.1)
     return norm(x, 0.95)
 
 timing = {}
 voice_track = np.zeros((N, 2))
 for nid, t0, t1, text, speed, pitch in NARRATION:
     win = t1 - t0
-    sp = speed
+    sp = 1.04  # length_scale Piper (>1 = plus lent, plus posé)
     path = os.path.join(VDIR, nid + '.wav')
     for _ in range(8):
-        sr, x = tts(text, 'mb-fr1', sp, pitch, path)
+        sr, x = tts(text, 'narr', sp, path)
         dur = len(x) / sr
-        if dur <= win * 0.985 or sp >= 300:
+        if dur <= win * 0.985 or sp <= 0.6:
             break
-        sp = min(300, sp * dur / (win * 0.97) + 4)
+        sp = max(0.6, sp * win * 0.96 / dur)
     y = voice_fx(x, sr)
     wavfile.write(path, SR, (y * 32767).astype(np.int16))
     timing[nid] = dict(start=t0, dur=len(y) / SR, text=text, speed=sp)
     place(voice_track, y, t0, gain=1.0)
-    print('narration %s %.2fs (fenêtre %.2fs, vitesse %d)' % (nid, len(y) / SR, win, sp))
+    print('narration %s %.2fs (fenêtre %.2fs, length_scale %.2f)' % (nid, len(y) / SR, win, sp))
 
 shout_track = np.zeros((N, 2))
 for sid, t0, text, voice, speed, pitch in SHOUTS:
     path = os.path.join(VDIR, sid + '.wav')
-    sr, x = tts(text, voice, speed, pitch, path)
+    sr, x = tts(text, voice, 0.9, path)
     y = voice_fx(x, sr, deep=False)
     y = filt(y, 'high', 250)
     wavfile.write(path, SR, (y * 32767).astype(np.int16))

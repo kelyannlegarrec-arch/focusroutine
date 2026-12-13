@@ -22,7 +22,7 @@ le_geant/
 │   ├── render_all.sh    # rendu final des 2400 images (3 processus parallèles, reprise possible)
 │   ├── preview.sh       # aperçus basse résolution
 │   ├── contact.py       # planche contact d'aperçus
-│   ├── audio.py         # narration (espeak-ng + MBROLA), musique et bruitages synthétisés, mixage
+│   ├── audio.py         # narration (Piper TTS), cris, musique, bruitages, mixage
 │   └── compose.py       # sous-titres TikTok, titre, transitions, flashs, export MP4 (FFmpeg)
 ├── assets/fonts/        # Luckiest Guy (Apache 2.0), Anton (OFL)
 ├── audio/               # voix/*.wav, music/music.wav, sfx/sfx.wav, mix_final.wav
@@ -32,8 +32,8 @@ le_geant/
 ```
 
 ## Reproduire
-Prérequis (Ubuntu) : `blender` (4.0), `xvfb`, `ffmpeg`, `espeak-ng`, `mbrola`, `mbrola-fr1`,
-`mbrola-fr4`, `fonts-noto-color-emoji`, Python 3 avec `numpy`, `scipy`, `pillow`.
+Prérequis (Ubuntu) : `blender` (4.0), `xvfb`, `ffmpeg`, `pip install piper-tts`, voix Piper
+`fr_FR-tom-medium`, `fr_FR-siwis-medium`, `fr_FR-upmc-medium` dans `models/voices/` (rhasspy/piper-voices sur Hugging Face), `fonts-noto-color-emoji`, Python 3 avec `numpy`, `scipy`, `pillow`.
 
 ```bash
 cd le_geant
@@ -53,7 +53,7 @@ python3 scripts/compose.py .                                                    
   étoile jaune), marche/course procédurales, regards, clignements, expressions (surprise, peur,
   joie…). Le géant (~55 m de haut, ~10× les maisons) : paupières animées, pupilles, sourcils,
   bouche, respiration, bras en cinématique inverse.
-- **Audio** : narration française synthétisée (espeak-ng + voix MBROLA fr1/fr4) ; musique et
+- **Audio** : narration française en voix neuronale Piper (narrateur `tom`, cris `siwis` et `upmc`), musique et
   bruitages 100 % synthétisés en Python (aucun son externe). Les pas sont synchronisés sur le
   cycle de marche exporté depuis l'animation. Loudness normalisée à −14 LUFS.
 - **Sous-titres** : police Luckiest Guy, jaune vif, contour noir épais, ombre portée, apparition
