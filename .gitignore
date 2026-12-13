@@ -22,3 +22,9 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Projet vidéo LE GÉANT : fichiers intermédiaires
+le_geant/renders/
+le_geant/build/
+le_geant/logs/
+le_geant/scripts/__pycache__/
