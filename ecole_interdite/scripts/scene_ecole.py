@@ -1148,9 +1148,10 @@ def build_char(cid, cfg):
     elif hs == 'afro':
         A('afro', SPH, hairm, loc=(0, 0.06, 0.14), scl=(0.5, 0.48, 0.44), parent=hc)
     elif hs == 'cap':
-        A('hcap', RB, hairm, loc=(0, 0.06, 0.12), scl=(0.375, 0.35, 0.2), parent=hc)
+        A('hback', RB, hairm, loc=(0, 0.2, 0.02), scl=(0.37, 0.15, 0.2), parent=hc)
         capm = cloth_mat(cfg.get('cap_col', '#1e88e5'))
-        A('capd', m_hemi(), capm, loc=(0, 0.0, 0.17), scl=(0.39, 0.37, 0.26), parent=hc)
+        A('capd', RB, capm, loc=(0, 0.01, 0.25), scl=(0.39, 0.36, 0.135), parent=hc)
+        A('capb', SPH_LO, capm, loc=(0, 0.0, 0.39), scl=0.04, parent=hc)
         A('brim', RBS, capm, loc=(0, -0.38, 0.19), rot=(0.1, 0, 0), scl=(0.24, 0.16, 0.02), parent=hc)
     elif hs == 'bald':
         for sx in (-1, 1):
