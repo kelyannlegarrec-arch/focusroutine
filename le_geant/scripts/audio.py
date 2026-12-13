@@ -112,20 +112,39 @@ def norm(x, peak=0.9):
 VOICE_DIR = os.path.join(PROJ, 'models', 'voices')
 _PIPER = {}
 # voix Piper (neuronales, libres) : narrateur = tom ; cris = siwis (femme) / upmc-pierre (homme)
-# 3e valeur : transposition en demi-tons (voix + formants vers le haut = timbre cartoon)
-PIPER_VOICES = {'narr': ('fr_FR-tom-medium', None, 2.0),
-                'mb-fr1': ('fr_FR-upmc-medium', 1, 4.0),
-                'mb-fr4': ('fr_FR-siwis-medium', None, 3.0)}
+# voix : (modèle, speaker, F0 médian visé en Hz, amplification de l'intonation, décalage des formants en demi-tons)
+# Style « narrateur TikTok cartoon » : timbre naturel, intonation très expressive, débit rapide.
+PIPER_VOICES = {'narr': ('fr_FR-tom-medium', None, 165, 1.9, 0.8),
+                'mb-fr1': ('fr_FR-upmc-medium', 1, 210, 1.6, 1.0),
+                'mb-fr4': ('fr_FR-siwis-medium', None, 310, 1.5, 1.0)}
+BASE_PACE = 0.88  # length_scale Piper de départ (<1 = débit plus rapide)
+
+def world_style(x, sr, f0_target, range_mult, formant_semi):
+    """Re-synthèse WORLD : F0 recentré + intonation amplifiée, formants légèrement décalés."""
+    import pyworld as pw
+    x = np.ascontiguousarray(x, dtype=np.float64)
+    f0, t = pw.harvest(x, sr, f0_floor=60, f0_ceil=600)
+    sp = pw.cheaptrick(x, f0, t, sr)
+    ap = pw.d4c(x, f0, t, sr)
+    v = f0 > 0
+    if v.sum() > 5:
+        semi = 12 * np.log2(f0[v] / np.median(f0[v]))
+        f0[v] = f0_target * 2 ** (semi * range_mult / 12)
+    if formant_semi:
+        a = 2 ** (formant_semi / 12)
+        k = np.arange(sp.shape[1])
+        sp = np.stack([np.interp(k / a, k, row) for row in sp])
+        ap = np.stack([np.interp(k / a, k, row) for row in ap])
+    return pw.synthesize(f0, sp, ap, sr)
 
 def tts(text, voice, length_scale, path):
     import warnings, wave
     warnings.filterwarnings('ignore')
     from piper import PiperVoice, SynthesisConfig
-    name, spk, semi = PIPER_VOICES[voice]
-    r = 2 ** (semi / 12)
+    name, spk, f0t, rng_mult, fsemi = PIPER_VOICES[voice]
     if name not in _PIPER:
         _PIPER[name] = PiperVoice.load(os.path.join(VOICE_DIR, name + '.onnx'))
-    cfg = SynthesisConfig(speaker_id=spk, length_scale=length_scale * r,
+    cfg = SynthesisConfig(speaker_id=spk, length_scale=length_scale,
                           noise_scale=0.8, noise_w_scale=1.0)
     with wave.open(path, 'wb') as wf:
         _PIPER[name].synthesize_wav(text, wf, syn_config=cfg)
@@ -134,7 +153,7 @@ def tts(text, voice, length_scale, path):
     if x.ndim > 1:
         x = x.mean(1)
     x /= 32768.0
-    x = signal.resample(x, int(len(x) / r))  # transposition cartoon (durée conservée via length_scale)
+    x = world_style(x, sr, f0t, rng_mult, fsemi)
     # suppression des silences de début/fin
     a = np.abs(x)
     thr = 0.01 * a.max()
@@ -160,7 +179,7 @@ timing = {}
 voice_track = np.zeros((N, 2))
 for nid, t0, t1, text, speed, pitch in NARRATION:
     win = t1 - t0
-    sp = 1.04  # length_scale Piper (>1 = plus lent, plus posé)
+    sp = BASE_PACE
     path = os.path.join(VDIR, nid + '.wav')
     for _ in range(8):
         sr, x = tts(text, 'narr', sp, path)
@@ -177,7 +196,7 @@ for nid, t0, t1, text, speed, pitch in NARRATION:
 shout_track = np.zeros((N, 2))
 for sid, t0, text, voice, speed, pitch in SHOUTS:
     path = os.path.join(VDIR, sid + '.wav')
-    sr, x = tts(text, voice, 0.9, path)
+    sr, x = tts(text, voice, 0.85, path)
     y = voice_fx(x, sr, deep=False)
     y = filt(y, 'high', 250)
     wavfile.write(path, SR, (y * 32767).astype(np.int16))
