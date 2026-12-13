@@ -60,7 +60,10 @@ python3 scripts/compose.py .                               # sous-titres + expor
   portes qui s'ouvrent, néons qui clignotent, sonnerie qui vibre, têtes des élèves qui se retournent,
   professeur qui se lève et dont le cou s'allonge, passage jour → nuit → matin, caméra en mouvement
   sur chaque plan (travellings, zooms, plans de dos, gros plans avec profondeur de champ).
-- **Voix** : Piper TTS (voix neuronales libres) re-synthétisées avec le vocodeur WORLD pour donner à
+- **Voix** : Piper TTS (voix neuronales libres) re-synthétisées avec le vocodeur WORLD. Le narrateur est
+  généré segment par segment (pauses courtes sur « … », mots en MAJUSCULES accentués : plus aigus et plus
+  forts, montée sur les révélations), sans écho, volume constant ; réglé sur la hauteur (≈ 170 Hz), le débit
+  et l'intonation mesurés sur la vidéo de référence, sans cloner de voix. Les autres voix donnent à
   chaque personnage son timbre (narrateur jeune et expressif, enfants, vieil habitant, chuchotement,
   professeur grave doublé à l'octave).
 - **Musique et bruitages** : 100 % synthétisés en Python (aucun son externe) : boîte à musique,

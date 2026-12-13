@@ -116,7 +116,7 @@ _PIPER = {}
 # voix : (modèle Piper, speaker, F0 médian visé (Hz), amplification de l'intonation,
 #         décalage des formants (demi-tons), length_scale de départ, gain)
 VOICES = {
-    'narr':    ('fr_FR-tom-medium', None, 172, 1.9, 1.0, 0.88, 1.0),     # narrateur jeune et dynamique
+    'narr':    ('fr_FR-tom-medium', None, 152, 1.6, 0.7, 0.8, 1.0),      # narrateur jeune et dynamique
     'mia':     ('fr_FR-siwis-medium', None, 330, 1.5, 2.6, 0.9, 0.9),    # petite fille
     'papy':    ('fr_FR-upmc-medium', 1, 112, 1.3, -1.2, 1.05, 0.95),     # vieil habitant
     'noa':     ('fr_FR-tom-medium', None, 262, 1.6, 2.8, 0.92, 0.95),    # le nouveau
@@ -176,18 +176,113 @@ def tts(text, voice, length_scale, path):
         y = y[max(0, idx[0] - int(0.02 * sr)): idx[-1] + int(0.08 * sr)]
     return sr, y
 
+# ---- narrateur « storytelling TikTok » : segments, pauses courtes, mots accentués
+import re
+PAUSE = 0.13   # pause très courte sur « … »
+
+def piper_raw(text, voice, length_scale):
+    import warnings, wave
+    warnings.filterwarnings('ignore')
+    from piper import PiperVoice, SynthesisConfig
+    name, spk = VOICES[voice][0], VOICES[voice][1]
+    if name not in _PIPER:
+        _PIPER[name] = PiperVoice.load(os.path.join(VOICE_DIR, name + '.onnx'))
+    cfg = SynthesisConfig(speaker_id=spk, length_scale=length_scale, noise_scale=0.75, noise_w_scale=0.9)
+    tmp = os.path.join(PROJ, 'build', '_seg.wav')
+    with wave.open(tmp, 'wb') as wf:
+        _PIPER[name].synthesize_wav(text, wf, syn_config=cfg)
+    sr, x = wavfile.read(tmp)
+    return sr, x.astype(np.float64) / 32768.0
+
+def trim(x, sr, head=0.01, tail=0.04):
+    a = np.abs(x)
+    idx = np.where(a > 0.012 * a.max())[0]
+    if len(idx) == 0:
+        return x
+    return x[max(0, idx[0] - int(head * sr)): idx[-1] + int(tail * sr)]
+
+def narr_segment(seg, length_scale, reveal):
+    """Un segment de phrase : mots en MAJUSCULES accentués (plus aigus, plus forts)."""
+    import pyworld as pw
+    words = seg.split()
+    emph = [w_.strip('.,!?…;:\'"') .isupper() and len(re.sub(r'[^A-ZÀ-Ý]', '', w_)) > 1 for w_ in words]
+    text = seg.lower()
+    sr, x = piper_raw(text, 'narr', length_scale)
+    x = trim(x, sr)
+    f0, t = pw.harvest(np.ascontiguousarray(x), sr, f0_floor=60, f0_ceil=600)
+    sp = pw.cheaptrick(x, f0, t, sr)
+    ap = pw.d4c(x, f0, t, sr)
+    _, _, f0t, rm, fs, _, _ = VOICES['narr']
+    v = f0 > 0
+    semi = np.zeros_like(f0)
+    if v.sum() > 5:
+        semi[v] = 12 * np.log2(f0[v] / np.median(f0[v])) * rm
+    # profil d'accentuation : position des mots estimée sur la longueur des lettres
+    nfr = len(f0)
+    boost = np.zeros(nfr)
+    gainc = np.ones(nfr)
+    letters = [max(1, len(re.sub(r'[^\wÀ-ÿ]', '', w_))) + 1 for w_ in words]
+    tot = float(sum(letters))
+    acc = 0.0
+    for w_, l, e in zip(words, letters, emph):
+        a, b = acc / tot, (acc + l) / tot
+        acc += l
+        if e:
+            i0, i1 = int(a * nfr), int(b * nfr)
+            boost[i0:i1] += 3.2
+            gainc[i0:i1] *= 1.7
+    k = np.hanning(15)
+    k /= k.sum()
+    boost = np.convolve(boost, k, 'same')
+    gainc = np.convolve(gainc, k, 'same')
+    base = f0t * 2 ** ((1.6 if reveal else 0.0) / 12)
+    # légère montée en fin de segment de révélation, descente sinon
+    tail = np.linspace(0, 1, nfr) ** 3 * (1.5 if reveal else -0.8)
+    f0n = np.where(v, base * 2 ** ((semi + boost + tail) / 12), 0.0)
+    if fs:
+        a_ = 2 ** (fs / 12)
+        kk = np.arange(sp.shape[1])
+        sp = np.stack([np.interp(kk / a_, kk, row) for row in sp])
+        ap = np.stack([np.interp(kk / a_, kk, row) for row in ap])
+    sp = sp * gainc[:, None]
+    y = pw.synthesize(f0n, sp, ap, sr)
+    return sr, trim(y, sr)
+
+def tts_narr(text, length_scale):
+    segs = [p.strip() for p in text.split('…')]
+    out = []
+    sr = 22050
+    for i, seg in enumerate(segs):
+        if not seg or not re.search(r'\w', seg):
+            continue
+        reveal = any(w_.isupper() and len(w_) > 1 for w_ in seg.split()) or seg.endswith('!')
+        sr, y = narr_segment(seg, length_scale, reveal)
+        if out:
+            out.append(np.zeros(int(PAUSE * sr)))
+        out.append(y)
+    return sr, np.concatenate(out)
+
 def voice_fx(x, sr, voice):
     x = signal.resample_poly(x, SR, sr)
     x = filt(x, 'high', 70 if voice != 'teacher' else 40)
     pres = filt(x, 'band', (2500, 6000))
     low = filt(x, 'band', (110, 280))
-    x = x + 0.25 * pres + (0.3 if voice in ('narr', 'teacher', 'papy') else 0.0) * low
+    if voice == 'narr':
+        # EQ voix TikTok : coupe le bas, présence + brillance légères, compression douce
+        x = filt(x, 'high', 90)
+        x = x + 0.35 * pres + 0.15 * low + 0.12 * filt(x, 'high', 7000)
+    else:
+        x = x + 0.25 * pres + (0.3 if voice in ('teacher', 'papy') else 0.0) * low
     if voice == 'whisper':
         x = filt(x, 'high', 300)
     x = x / (np.max(np.abs(x)) + 1e-9)
     e = np.sqrt(np.maximum(signal.sosfilt(sos('low', 12), x ** 2), 0) + 1e-9)
     g = 1.0 / np.maximum(1.0, (e / 0.3) ** 0.4)
     x = np.tanh(x * g * 1.1)
+    if voice == 'narr':   # volume constant d'une ligne à l'autre (RMS visé, crête limitée)
+        r = np.sqrt(np.mean(x ** 2)) + 1e-9
+        x = np.tanh(x * (0.2 / r) * 1.2) / 1.2
+        return x
     if voice == 'papy':   # léger chevrotement
         x *= 1.0 + 0.08 * np.sin(2 * np.pi * 5.5 * np.arange(len(x)) / SR)
     return norm(x, 0.95)
@@ -200,7 +295,7 @@ for lid, t0, t1, text, voice in LINES:
     sp = VOICES[voice][5]
     path = os.path.join(VDIR, lid + '.wav')
     for _ in range(8):
-        sr, x = tts(text, voice, sp, path)
+        sr, x = tts_narr(text, sp) if voice == 'narr' else tts(text, voice, sp, path)
         dur = len(x) / sr
         if dur <= win * 0.985 or sp <= 0.6:
             break
@@ -219,7 +314,7 @@ for lid, t0, t1, text, voice in LINES:
 with open(os.path.join(PROJ, 'build', 'narration_timing.json'), 'w') as fh:
     json.dump(timing, fh, indent=1, ensure_ascii=False)
 
-voice_track = reverb(voice_track, make_ir(0.9, 0.3, 1), 0.08)
+# narration et dialogues : secs (pas d'écho)
 # chuchotement : grande réverbération + écho ; professeur : salle de classe
 wh = fx_track.copy()
 wh[:int(50 * SR)] = reverb(fx_track[:int(50 * SR)], make_ir(3.2, 1.4, 3), 0.55)
