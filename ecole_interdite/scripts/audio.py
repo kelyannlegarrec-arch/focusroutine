@@ -287,6 +287,37 @@ def voice_fx(x, sr, voice):
         x *= 1.0 + 0.08 * np.sin(2 * np.pi * 5.5 * np.arange(len(x)) / SR)
     return norm(x, 0.95)
 
+# ---- narrateur cloné (XTTS-v2, voir xtts_narr.py) : hauteur recalée sur la référence
+XTTS_DIR = os.path.join(PROJ, 'build', 'xtts_narr')
+XTTS_F0, XTTS_RANGE = 166, 1.2
+_starts = sorted(l[1] for l in LINES)
+
+def xtts_line(lid, t0):
+    import pyworld as pw
+    sr, x = wavfile.read(os.path.join(XTTS_DIR, lid + '.wav'))
+    x = x.astype(np.float64)
+    if x.dtype != np.float64 or np.max(np.abs(x)) > 2:
+        x = x / 32768.0
+    nxt = min([s for s in _starts if s > t0 + 0.01] + [DURATION])
+    allowed = nxt - t0 - 0.12
+    fp = 5.0
+    f0, t = pw.harvest(x, sr, f0_floor=60, f0_ceil=600, frame_period=fp)
+    sp = pw.cheaptrick(x, f0, t, sr)
+    ap = pw.d4c(x, f0, t, sr)
+    v = f0 > 0
+    semi = 12 * np.log2(f0[v] / np.median(f0[v]))
+    f0[v] = XTTS_F0 * 2 ** (semi * XTTS_RANGE / 12)
+    dur = len(x) / sr
+    k = min(1.0, max(0.82, allowed / dur))
+    if k < 1.0:   # resserre le débit sans changer la hauteur
+        n2 = int(round(len(f0) * k))
+        idx = np.linspace(0, len(f0) - 1, n2)
+        near = np.round(idx).astype(int)
+        f0 = np.where(f0[near] > 0, np.interp(idx, np.arange(len(f0)), f0), 0.0)
+        sp = np.ascontiguousarray(sp[near]); ap = np.ascontiguousarray(ap[near])
+    y = pw.synthesize(np.ascontiguousarray(f0), sp, ap, sr, frame_period=fp)
+    return sr, y, k
+
 timing = {}
 voice_track = np.zeros((N, 2))
 fx_track = np.zeros((N, 2))   # voix avec effets spatiaux (chuchotement, professeur)
@@ -294,12 +325,15 @@ for lid, t0, t1, text, voice in LINES:
     win = t1 - t0
     sp = VOICES[voice][5]
     path = os.path.join(VDIR, lid + '.wav')
-    for _ in range(8):
+    use_x = voice == 'narr' and os.path.exists(os.path.join(XTTS_DIR, lid + '.wav'))
+    for _ in range(0 if use_x else 8):
         sr, x = tts_narr(text, sp) if voice == 'narr' else tts(text, voice, sp, path)
         dur = len(x) / sr
         if dur <= win * 0.985 or sp <= 0.6:
             break
         sp = max(0.6, sp * win * 0.96 / dur)
+    if use_x:
+        sr, x, sp = xtts_line(lid, t0)
     y = voice_fx(x, sr, voice)
     wavfile.write(path, SR, (y * 32767).astype(np.int16))
     timing[lid] = dict(start=t0, dur=len(y) / SR, text=text, voice=voice, length_scale=round(sp, 3))
