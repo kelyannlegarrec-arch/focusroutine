@@ -53,7 +53,7 @@ python3 scripts/compose.py .                                                    
   étoile jaune), marche/course procédurales, regards, clignements, expressions (surprise, peur,
   joie…). Le géant (~55 m de haut, ~10× les maisons) : paupières animées, pupilles, sourcils,
   bouche, respiration, bras en cinématique inverse.
-- **Audio** : narration française en voix neuronale Piper (narrateur `tom`, cris `siwis` et `upmc`), musique et
+- **Audio** : narration française en voix neuronale Piper transposée vers l'aigu pour un timbre cartoon (narrateur `tom` +3,5 demi-tons, cris `siwis` et `upmc`), musique et
   bruitages 100 % synthétisés en Python (aucun son externe). Les pas sont synchronisés sur le
   cycle de marche exporté depuis l'animation. Loudness normalisée à −14 LUFS.
 - **Sous-titres** : police Luckiest Guy, jaune vif, contour noir épais, ombre portée, apparition

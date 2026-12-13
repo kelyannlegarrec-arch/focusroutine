@@ -112,19 +112,21 @@ def norm(x, peak=0.9):
 VOICE_DIR = os.path.join(PROJ, 'models', 'voices')
 _PIPER = {}
 # voix Piper (neuronales, libres) : narrateur = tom ; cris = siwis (femme) / upmc-pierre (homme)
-PIPER_VOICES = {'narr': ('fr_FR-tom-medium', None),
-                'mb-fr1': ('fr_FR-upmc-medium', 1),
-                'mb-fr4': ('fr_FR-siwis-medium', None)}
+# 3e valeur : transposition en demi-tons (voix + formants vers le haut = timbre cartoon)
+PIPER_VOICES = {'narr': ('fr_FR-tom-medium', None, 3.5),
+                'mb-fr1': ('fr_FR-upmc-medium', 1, 4.0),
+                'mb-fr4': ('fr_FR-siwis-medium', None, 3.0)}
 
 def tts(text, voice, length_scale, path):
     import warnings, wave
     warnings.filterwarnings('ignore')
     from piper import PiperVoice, SynthesisConfig
-    name, spk = PIPER_VOICES[voice]
+    name, spk, semi = PIPER_VOICES[voice]
+    r = 2 ** (semi / 12)
     if name not in _PIPER:
         _PIPER[name] = PiperVoice.load(os.path.join(VOICE_DIR, name + '.onnx'))
-    cfg = SynthesisConfig(speaker_id=spk, length_scale=length_scale,
-                          noise_scale=0.667, noise_w_scale=0.8)
+    cfg = SynthesisConfig(speaker_id=spk, length_scale=length_scale * r,
+                          noise_scale=0.8, noise_w_scale=1.0)
     with wave.open(path, 'wb') as wf:
         _PIPER[name].synthesize_wav(text, wf, syn_config=cfg)
     sr, x = wavfile.read(path)
@@ -132,6 +134,7 @@ def tts(text, voice, length_scale, path):
     if x.ndim > 1:
         x = x.mean(1)
     x /= 32768.0
+    x = signal.resample(x, int(len(x) / r))  # transposition cartoon (durée conservée via length_scale)
     # suppression des silences de début/fin
     a = np.abs(x)
     thr = 0.01 * a.max()
