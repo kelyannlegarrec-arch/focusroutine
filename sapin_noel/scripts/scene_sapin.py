@@ -2240,6 +2240,7 @@ def shot(t):
         u = sm5((t - 12.4) / 3.0)
         loc = LW(lerp(0.45, 0.35, u), lerp(-0.55, -0.75, u), lerp(2.75, 2.55, u))
         tgt = head_of('leo', t, -0.25)
+        tgt = Vector((tgt.x, tgt.y, min(tgt.z, LW(0, 0, 2.2).z)))   # ne pas viser sous le plancher de la chambre
         return loc, tgt, 18, 0.0, None, 'leo_in'
     if t < 18.0:
         u = sm5((t - 15.4) / 2.6)
