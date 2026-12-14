@@ -724,6 +724,18 @@ pad([D - 12, D - 11, D - 5, D + 1], 78.85, 80.0, 0.07, 900, a=0.05, r=0.5)
 sleigh(78.9, 79.8, 0.03)
 
 # ------------------------------------------------------------------ BRUITAGES
+def door_creak(t0, t1, gain=0.25, pitch=1.0):
+    n = int((t1 - t0) * SR)
+    tt = np.arange(n) / SR
+    u = tt / (t1 - t0)
+    f = pitch * (18 + 30 * np.sin(np.pi * u) + 8 * np.sin(tt * 7) + 3 * np.sin(tt * 23))
+    s = saw(f, n)
+    s = filt(s, 'band', (250, 2600))
+    s = s / (np.max(np.abs(s)) + 1e-9)
+    s += 0.25 * filt(noise(n), 'band', (1500, 4000)) * np.abs(np.sin(tt * 31))
+    s *= env_asr(n, 0.15, 0.25)
+    place(sfx, s * gain, t0, pan=0.1)
+
 def snow_step(t, gain):
     """Pas dans la neige : craquement granuleux."""
     n = int(0.2 * SR)
