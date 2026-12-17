@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Montage final de « DANS CETTE VILLE, ON VIT DANS UN SAPIN DE NOËL ! » :
+"""Montage final de « PERSONNE NE DOIT REGARDER PAR LA FENÊTRE À MINUIT ! » :
 images 3D + sous-titres TikTok + transitions + audio -> MP4.
 
 Usage :
@@ -10,7 +10,7 @@ import os, sys, json, math, subprocess
 from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageChops
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from story import CAPTIONS, TITLE, SERIES, HITS, FLASHES, SCENE_STARTS, FPS, DURATION, W, H
+from story import CAPTIONS, TITLE, SERIES, PART2_T, HITS, FLASHES, SCENE_STARTS, FPS, DURATION, W, H
 
 PROJ = sys.argv[1]
 MODE = sys.argv[2] if len(sys.argv) > 2 else 'full'
@@ -214,12 +214,12 @@ def draw_captions(base, t):
                     paste_scaled(base, ei, ex + ei.width / 2, ey + sz * 0.55, pop(age, 0.3) * wob * (0.85 + 0.15 * out), out)
 
 def draw_title(base, t):
-    if t < 78.8:
+    if t < PART2_T - 0.2:
         a = clamp((t - 0.2) / 0.4)
         im = word_img(SERIES, 44, WHITE)
         paste_scaled(base, im[0], W / 2, 240, 1.0, a * 0.95)
     else:
-        age = t - 79.0
+        age = t - PART2_T
         if age >= 0:
             im = word_img('PARTIE 2 ?', 120, WHITE)
             wob = 1.0 + 0.03 * math.sin(age * 7)
@@ -317,7 +317,7 @@ af = ('loudnorm=I=-14:TP=-1.5:LRA=11:measured_I=%s:measured_TP=%s:measured_LRA=%
 subprocess.run(['ffmpeg', '-hide_banner', '-y', '-i', audio_in, '-af', af, '-ar', '48000', audio_ln],
                check=True, capture_output=True)
 
-out_mp4 = os.path.join(PROJ, 'DANS_CETTE_VILLE_ON_VIT_DANS_UN_SAPIN.mp4')
+out_mp4 = os.path.join(PROJ, 'PERSONNE_NE_REGARDE_A_MINUIT.mp4')
 cmd = ['ffmpeg', '-hide_banner', '-y',
        '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', '%dx%d' % (W, H), '-r', str(FPS), '-i', '-',
        '-i', audio_ln,
