@@ -2050,7 +2050,7 @@ def shot(t):
     if t < 67.1:
         u = sm5((t - 62.4) / 4.7)
         hd = head_of('hugo', t)
-        loc = hd + Vector((lerp(-1.1, -0.95, u), lerp(1.3, 1.15, u), 0.1))
+        loc = hd + Vector((lerp(-0.85, -0.72, u), lerp(1.3, 1.15, u), 0.1))
         return loc, hd + Vector((0, 0, -0.06)), lerp(28, 32, u), 0.0, 2.2, 'room'
     if t < 70.0:
         u = sm5((t - 67.1) / 2.9)
