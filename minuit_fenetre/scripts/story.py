@@ -38,7 +38,7 @@ LINES = [
     ("d03", 24.20, 27.60, "Tu ne comprends pas… la dernière personne qui a regardé dehors a disparu !", "tim"),
     ("n06", 27.80, 30.90, "Mais le nouveau garçon ne croyait ABSOLUMENT PAS à cette histoire…", "narr"),
     ("n07", 31.30, 35.00, "Il était seul dans sa chambre… et il était presque MINUIT.", "narr"),
-    ("n08", 39.60, 43.30, "Mais cette nuit-là… quelque chose frappa directement à sa FENÊTRE…", "narr"),
+    ("n08", 39.60, 43.30, "Mais cette nuit-là… quelque chose a frappé directement à sa FENÊTRE…", "narr"),
     ("n09", 44.30, 47.45, "Il s'approcha lentement… et écarta le rideau…", "narr"),
     ("n10", 48.60, 52.65, "Et lorsqu'il regarda dehors… il vit quelque chose qu'il n'aurait JAMAIS dû voir…", "narr"),
     ("n11", 54.80, 56.90, "C'était son propre DOUBLE !", "narr"),
